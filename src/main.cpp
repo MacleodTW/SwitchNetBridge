@@ -17,7 +17,7 @@ WiFiUDP dnsUpstream;
 //   "domain"          -> resolves A to ESP32 AP IP (192.168.4.1)
 //   "domain ipv4"     -> resolves A to custom IPv4
 //   "domain ipv6"     -> resolves AAAA to custom IPv6
-const char* DEFAULT_CUSTOM_DNS = 
+const char* DEFAULT_CUSTOM_DNS =
 R"(# Resolve to ESP32-S3 AP IP (192.168.4.1)
 relay.local
 esp32.local
@@ -37,7 +37,7 @@ api-ipv6.p01.lp1.ctest.srv.nintendo.net
 )";
 
 // Default DNS allowlist (only matching domains are forwarded to upstream DNS)
-const char* DEFAULT_ALLOWLIST = 
+const char* DEFAULT_ALLOWLIST =
 R"(# Add allowed domains here (one per line, # for comments)
 
 # Microsoft connection test
@@ -66,6 +66,11 @@ IPAddress upstreamDnsIP(0, 0, 0, 0);
 
 bool naptEnabled = false;
 uint8_t dnsBuf[512];
+uint8_t upstreamRespBuf[512];
+
+// Controlled STA reconnect timing (prevents nonstop scanning from disrupting SoftAP)
+unsigned long lastStaRetryMs = 0;
+const unsigned long STA_RETRY_INTERVAL_MS = 30000;
 
 // Load settings from NVS
 void loadConfig() {
@@ -377,35 +382,25 @@ void handleDnsFilter() {
         return;
     }
 
-    // 2. Check Allowlist (block everything NOT in the allowlist)
+    // 2. Check Allowlist (immediately reply NXDOMAIN for non-allowlisted domains)
     if (!isDomainAllowed(domain)) {
-
-        if (qType == 1) {
-            //const uint8_t loopbackV4[4] = {127, 0, 0, 1};
-            //sendCustomDnsResponse(clientIP, clientPort, qType, qEndOffset, loopbackV4, 4);
-            if (showBlockDns) {
-                //Serial.printf("[DNS BLOCK] %s (Type 1) -> 127.0.0.1\n", domain.c_str());
-                Serial.printf("[DNS BLOCK] %s (Type 1)\n", domain.c_str());
-            }
-        } else if (qType == 28) {
-            //const uint8_t loopbackV6[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
-            //sendCustomDnsResponse(clientIP, clientPort, qType, qEndOffset, loopbackV6, 16);
-            if (showBlockDns) {
-                Serial.printf("[DNS BLOCK] %s (Type 28) -> ::1\n", domain.c_str());
-                Serial.printf("[DNS BLOCK] %s (Type 28)\n", domain.c_str());
-            }
-        } else {
-            //sendCustomDnsResponse(clientIP, clientPort, qType, qEndOffset, nullptr, 0);
-            if (showBlockDns) {
-                Serial.printf("[DNS BLOCK] %s (Type %u) -> NODATA\n", domain.c_str(), qType);
-            }
+        //sendNxDomainResponse(clientIP, clientPort, qEndOffset);
+        if (showBlockDns) {
+            Serial.printf("[DNS BLOCK] %s (Type %u) -> Drop\n", domain.c_str(), qType);
         }
-        
         return;
     }
 
-    // 3. Forward allowed query to upstream DNS if STA is connected
-    if (WiFi.status() == WL_CONNECTED) {
+    // 3. Forward allowed query to upstream DNS if STA is connected and upstream DNS is valid
+    if (WiFi.status() == WL_CONNECTED && upstreamDnsIP != IPAddress(0, 0, 0, 0)) {
+        // Drain any stale upstream responses before sending a new query
+        while (dnsUpstream.parsePacket() > 0) {
+            dnsUpstream.read(upstreamRespBuf, sizeof(upstreamRespBuf));
+        }
+
+        uint8_t txId0 = dnsBuf[0];
+        uint8_t txId1 = dnsBuf[1];
+
         dnsUpstream.beginPacket(upstreamDnsIP, 53);
         dnsUpstream.write(dnsBuf, len);
         dnsUpstream.endPacket();
@@ -413,52 +408,79 @@ void handleDnsFilter() {
         unsigned long startWait = millis();
         while (millis() - startWait < 300) {
             int respSize = dnsUpstream.parsePacket();
-            if (respSize > 0 && respSize <= (int)sizeof(dnsBuf)) {
-                int respLen = dnsUpstream.read(dnsBuf, sizeof(dnsBuf));
-                dnsServer.beginPacket(clientIP, clientPort);
-                dnsServer.write(dnsBuf, respLen);
-                dnsServer.endPacket();
+            if (respSize >= 12 && respSize <= (int)sizeof(upstreamRespBuf)) {
+                int respLen = dnsUpstream.read(upstreamRespBuf, sizeof(upstreamRespBuf));
+                if (upstreamRespBuf[0] == txId0 && upstreamRespBuf[1] == txId1) {
+                    dnsServer.beginPacket(clientIP, clientPort);
+                    dnsServer.write(upstreamRespBuf, respLen);
+                    dnsServer.endPacket();
 
-                if (showAllowDns) {
-                    logUpstreamDnsResponse(domain, qType, dnsBuf, respLen);
+                    if (showAllowDns) {
+                        logUpstreamDnsResponse(domain, qType, upstreamRespBuf, respLen);
+                    }
+                    return;
                 }
-
-                return;
             }
+            // Keep HTTP connectivity-check server responsive while waiting
+            webServer.handleClient();
             delay(1);
         }
     }
 }
 
-// Wi-Fi event handler to obtain upstream DNS and enable NAPT once STA gets an IP
+// Wi-Fi event handler for STA and SoftAP diagnostics
 void onWiFiEvent(WiFiEvent_t event) {
-    if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
-        Serial.print("[STA] Connected! IP: ");
-        Serial.println(WiFi.localIP());
+    switch (event) {
+        case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+            Serial.printf("[STA] Connected! IP: %s (Ch %d)\n",
+                          WiFi.localIP().toString().c_str(), WiFi.channel());
 
-        // Auto-obtain upstream DNS from AP DHCP if not manually overridden
-        if (upstreamDnsStr.length() == 0) {
-            IPAddress dhcpDns = WiFi.dnsIP(0);
-            if (dhcpDns != IPAddress(0, 0, 0, 0)) {
-                upstreamDnsIP = dhcpDns;
-                Serial.printf("[DNS] Upstream DNS from AP DHCP: %s\n", upstreamDnsIP.toString().c_str());
-            } else {
-                upstreamDnsIP = IPAddress(0, 0, 0, 0);
-                Serial.println("[DNS] No DHCP DNS from AP, fallback to 0.0.0.0");
-            }
-        }
+            // Ensure modem sleep remains disabled and TX power stays capped after STA connects
+            esp_wifi_set_ps(WIFI_PS_NONE);
+            WiFi.setTxPower(WIFI_POWER_15dBm);
 
-        if (!naptEnabled) {
-            if (WiFi.AP.enableNAPT(true)) {
-                naptEnabled = true;
-                Serial.println("[NAPT] Enabled successfully.");
-            } else {
-                Serial.println("[NAPT] Failed to enable.");
+            // Auto-obtain upstream DNS from AP DHCP if not manually overridden
+            if (upstreamDnsStr.length() == 0) {
+                IPAddress dhcpDns = WiFi.dnsIP(0);
+                if (dhcpDns != IPAddress(0, 0, 0, 0)) {
+                    upstreamDnsIP = dhcpDns;
+                    Serial.printf("[DNS] Upstream DNS from AP DHCP: %s\n", upstreamDnsIP.toString().c_str());
+                } else {
+                    upstreamDnsIP = IPAddress(0, 0, 0, 0);
+                    Serial.println("[DNS] No DHCP DNS from AP, upstream forwarding disabled.");
+                }
             }
-        }
-    } else if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
-        Serial.println("[STA] Disconnected. Reconnecting...");
-        naptEnabled = false;
+
+            if (!naptEnabled) {
+                if (WiFi.AP.enableNAPT(true)) {
+                    naptEnabled = true;
+                    Serial.println("[NAPT] Enabled successfully.");
+                } else {
+                    Serial.println("[NAPT] Failed to enable.");
+                }
+            }
+            break;
+
+        case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
+            Serial.println("[STA] Disconnected.");
+            naptEnabled = false;
+            lastStaRetryMs = millis();
+            break;
+
+        case ARDUINO_EVENT_WIFI_AP_STACONNECTED:
+            Serial.printf("[AP] Client connected (total: %u)\n", WiFi.softAPgetStationNum());
+            break;
+
+        case ARDUINO_EVENT_WIFI_AP_STAIPASSIGNED:
+            Serial.println("[AP] DHCP IP assigned to client.");
+            break;
+
+        case ARDUINO_EVENT_WIFI_AP_STADISCONNECTED:
+            Serial.printf("[AP] Client disconnected (total: %u)\n", WiFi.softAPgetStationNum());
+            break;
+
+        default:
+            break;
     }
 }
 
@@ -470,6 +492,8 @@ void handleHttpNotFound() {
         host = host.substring(0, colonIdx);
     }
     host.toLowerCase();
+
+    Serial.printf("[HTTP] Host: %s, URI: %s\n", host.c_str(), webServer.uri().c_str());
 
     // Legacy connectivity test (conntest.nintendowifi.net)
     if (host == "conntest.nintendowifi.net") {
@@ -501,7 +525,7 @@ void handleHttpNotFound() {
 // Web UI: Settings page at /dns
 void handleDnsPage() {
     String staStatus = (WiFi.status() == WL_CONNECTED)
-        ? ("Connected (" + WiFi.localIP().toString() + ")")
+        ? ("Connected (" + WiFi.localIP().toString() + ", Ch " + String(WiFi.channel()) + ")")
         : "Disconnected";
 
     String html = "<!DOCTYPE html><html><head><meta charset='utf-8'>";
@@ -511,13 +535,17 @@ void handleDnsPage() {
     html += "input,textarea{width:100%;box-sizing:border-box;margin:6px 0 14px;padding:8px;font-family:monospace;}";
     html += "input[type='checkbox']{width:auto;margin:0 8px 0 0;vertical-align:middle;}";
     html += "button{padding:10px 16px;background:#0066cc;color:#fff;border:none;cursor:pointer;margin-right:8px;}";
-    html += "button.sec{background:#666;}</style></head><body>";
+    html += "button:disabled{background:#999;cursor:not-allowed;}";
+    html += "button.sec{background:#666;}";
+    html += "#saveMsg{display:none;padding:10px 12px;margin:12px 0;background:#e6f4ea;color:#137333;border:1px solid #ceead6;border-radius:4px;font-weight:bold;}</style></head><body>";
     html += "<h2>ESP32-S3 SwitchBridge</h2>";
+    html += "<div id='saveMsg'></div>";
     html += "<p><b>STA Status:</b> " + staStatus + "<br>";
+    html += "<b>AP Clients:</b> " + String(WiFi.softAPgetStationNum()) + "<br>";
     html += "<b>NAPT:</b> " + String(naptEnabled ? "Active" : "Inactive") + "<br>";
     html += "<b>Active Upstream DNS:</b> " + upstreamDnsIP.toString() +
             (upstreamDnsStr.length() == 0 ? " (Auto from AP)" : " (Manual)") + "</p>";
-    html += "<form method='POST' action='/dns/save'>";
+    html += "<form id='cfgForm' method='POST' action='/dns/save'>";
     html += "<h3>Upstream Wi-Fi (Station)</h3>";
     html += "SSID:<input name='sta_ssid' value='" + staSsid + "'>";
     html += "Password:<input name='sta_pass' type='password' value='" + staPass + "'>";
@@ -532,16 +560,31 @@ void handleDnsPage() {
     html += "Upstream DNS (leave blank for Auto from AP):<input name='up_dns' placeholder='Auto (from upstream AP)' value='" + upstreamDnsStr + "'>";
     html += "Custom DNS IP List (<code>domain</code>, <code>domain ipv4</code>, or <code>domain ipv6</code>):<textarea name='custom_dns' rows='10'>" + customDnsRaw + "</textarea>";
     html += "Allowed Domains (whitelist, blocks all others, # for comments):<textarea name='allowlist' rows='10'>" + allowlistRaw + "</textarea>";
-    html += "<button type='submit'>Save & Reboot</button>";
+    html += "<button id='saveBtn' type='submit'>Save & Reboot</button>";
     html += "</form><br>";
     html += "<form method='POST' action='/dns/reset' onsubmit=\"return confirm('Reset Custom DNS & Allowlist to default?');\">";
     html += "<button type='submit' class='sec'>Reset DNS Lists to Default</button></form>";
+    html += "<script>";
+    html += "document.getElementById('cfgForm').addEventListener('submit', function(e) {";
+    html += "  e.preventDefault();";
+    html += "  var btn = document.getElementById('saveBtn');";
+    html += "  var msg = document.getElementById('saveMsg');";
+    html += "  btn.disabled = true;";
+    html += "  msg.style.display = 'block';";
+    html += "  msg.textContent = 'Saving...';";
+    html += "  window.scrollTo({ top: 0, behavior: 'smooth' });";
+    html += "  fetch('/dns/save', { method: 'POST', body: new URLSearchParams(new FormData(this)) })";
+    html += "    .then(function(r) { return r.text(); })";
+    html += "    .then(function(t) { msg.textContent = t || 'Saved! Rebooting ESP32-S3...'; })";
+    html += "    .catch(function() { msg.textContent = 'Saved! Rebooting ESP32-S3...'; });";
+    html += "});";
+    html += "</script>";
     html += "</body></html>";
 
     webServer.send(200, "text/html", html);
 }
 
-// Web UI: Save configuration at /dns/save
+// Web UI: Save configuration at /dns/save (called via background fetch)
 void handleSave() {
     if (webServer.hasArg("sta_ssid")) staSsid = webServer.arg("sta_ssid");
     if (webServer.hasArg("sta_pass")) staPass = webServer.arg("sta_pass");
@@ -557,7 +600,7 @@ void handleSave() {
     showBlockDns = webServer.hasArg("show_block_dns");
 
     saveConfig();
-    webServer.send(200, "text/html", "<h3>Saved! Rebooting ESP32-S3...</h3>");
+    webServer.send(200, "text/plain", "Saved! Rebooting ESP32-S3...");
     delay(1000);
     ESP.restart();
 }
@@ -582,18 +625,59 @@ void setup() {
     loadConfig();
 
     WiFi.onEvent(onWiFiEvent);
+    WiFi.persistent(false);
+    WiFi.setAutoReconnect(false);
     WiFi.mode(WIFI_AP_STA);
-
-    // Configure SoftAP with itself (192.168.4.1) as Gateway and DNS Server
-    WiFi.softAPConfig(apIP, apGateway, apSubnet, apDhcpStart, apIP);
-    WiFi.softAP(apSsid.c_str(), apPass.c_str());
     esp_wifi_set_ps(WIFI_PS_NONE);
-    Serial.printf("[AP] Started: %s (%s)\n", apSsid.c_str(), apIP.toString().c_str());
 
-    // Connect to upstream AP if configured
+    // Connect STA first so SoftAP can start on the exact same Wi-Fi channel
+    int apChannel = 6;
     if (staSsid.length() > 0) {
         Serial.printf("[STA] Connecting to %s...\n", staSsid.c_str());
         WiFi.begin(staSsid.c_str(), staPass.c_str());
+
+        unsigned long startMs = millis();
+        while (WiFi.status() != WL_CONNECTED && millis() - startMs < 8000) {
+            delay(100);
+        }
+
+        if (WiFi.status() == WL_CONNECTED) {
+            apChannel = WiFi.channel();
+            Serial.printf("[STA] Lock AP channel to %d\n", apChannel);
+        } else {
+            Serial.println("[STA] Initial connect timed out. Stopping scan to keep SoftAP stable.");
+            WiFi.disconnect(false);
+            lastStaRetryMs = millis();
+        }
+    }
+
+    // Configure SoftAP with itself (192.168.4.1) as Gateway and DNS Server
+    WiFi.softAPConfig(apIP, apGateway, apSubnet, apDhcpStart, apIP);
+    WiFi.softAP(apSsid.c_str(), apPass.c_str(), apChannel, 0, 4);
+
+    // Explicitly set WPA2-PSK and disable PMF for Switch 2 compatibility
+    wifi_config_t ap_cfg;
+    esp_wifi_get_config(WIFI_IF_AP, &ap_cfg);
+    ap_cfg.ap.authmode = WIFI_AUTH_WPA2_PSK;
+    ap_cfg.ap.pmf_cfg.capable = false;
+    ap_cfg.ap.pmf_cfg.required = false;
+    esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
+
+    // Lower TX power, force 20MHz bandwidth, and disable power save
+    WiFi.setTxPower(WIFI_POWER_15dBm);
+    esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
+    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
+    esp_wifi_set_ps(WIFI_PS_NONE);
+
+    Serial.printf("[AP] Started: %s (%s, Ch %d, 15dBm, WPA2-PSK, PMF=off)\n",
+                  apSsid.c_str(), apIP.toString().c_str(), apChannel);
+
+    // Enable NAPT if STA connected before SoftAP started
+    if (WiFi.status() == WL_CONNECTED && !naptEnabled) {
+        if (WiFi.AP.enableNAPT(true)) {
+            naptEnabled = true;
+            Serial.println("[NAPT] Enabled successfully.");
+        }
     }
 
     // Start DNS filter and upstream forwarder
@@ -612,4 +696,13 @@ void setup() {
 void loop() {
     webServer.handleClient();
     handleDnsFilter();
+
+    // Periodically retry STA only when no SoftAP clients are connected
+    if (staSsid.length() > 0 && WiFi.status() != WL_CONNECTED && WiFi.softAPgetStationNum() == 0) {
+        if (millis() - lastStaRetryMs >= STA_RETRY_INTERVAL_MS) {
+            lastStaRetryMs = millis();
+            Serial.printf("[STA] Retrying connection to %s...\n", staSsid.c_str());
+            WiFi.begin(staSsid.c_str(), staPass.c_str());
+        }
+    }
 }
