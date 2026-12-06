@@ -64,13 +64,16 @@ IPAddress apSubnet(255, 255, 255, 0);
 IPAddress apDhcpStart(192, 168, 4, 2);
 IPAddress upstreamDnsIP(0, 0, 0, 0);
 
-bool naptEnabled = false;
+volatile bool apStarted = false;
+volatile bool naptEnabled = false;
 uint8_t dnsBuf[512];
 uint8_t upstreamRespBuf[512];
 
-// Controlled STA reconnect timing (prevents nonstop scanning from disrupting SoftAP)
+// Controlled STA reconnect and NAPT retry timing
 unsigned long lastStaRetryMs = 0;
 const unsigned long STA_RETRY_INTERVAL_MS = 30000;
+unsigned long lastNaptRetryMs = 0;
+const unsigned long NAPT_RETRY_INTERVAL_MS = 1000;
 
 // Load settings from NVS
 void loadConfig() {
@@ -382,11 +385,22 @@ void handleDnsFilter() {
         return;
     }
 
-    // 2. Check Allowlist (immediately reply NXDOMAIN for non-allowlisted domains)
+    // 2. Check Allowlist (immediately reply 0.0.0.0/:: for nintendo or NXDOMAIN for others)
     if (!isDomainAllowed(domain)) {
-        //sendNxDomainResponse(clientIP, clientPort, qEndOffset);
-        if (showBlockDns) {
-            Serial.printf("[DNS BLOCK] %s (Type %u) -> Drop\n", domain.c_str(), qType);
+        if (domain.indexOf("nintendo") >= 0) {
+            static const uint8_t zeroAddr[16] = {0};
+            int zeroLen = (qType == 1) ? 4 : ((qType == 28) ? 16 : 0);
+            sendCustomDnsResponse(clientIP, clientPort, qType, qEndOffset, zeroAddr, zeroLen);
+            if (showBlockDns) {
+                Serial.printf("[DNS BLOCK] %s (Type %u) -> %s\n",
+                              domain.c_str(), qType,
+                              zeroLen == 4 ? "0.0.0.0" : (zeroLen == 16 ? "::" : "NODATA"));
+            }
+        } else {
+            sendNxDomainResponse(clientIP, clientPort, qEndOffset);
+            if (showBlockDns) {
+                Serial.printf("[DNS BLOCK] %s (Type %u) -> NXDOMAIN\n", domain.c_str(), qType);
+            }
         }
         return;
     }
@@ -429,7 +443,7 @@ void handleDnsFilter() {
 }
 
 // Wi-Fi event handler for STA and SoftAP diagnostics
-void onWiFiEvent(WiFiEvent_t event) {
+void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
     switch (event) {
         case ARDUINO_EVENT_WIFI_STA_GOT_IP:
             Serial.printf("[STA] Connected! IP: %s (Ch %d)\n",
@@ -450,21 +464,22 @@ void onWiFiEvent(WiFiEvent_t event) {
                     Serial.println("[DNS] No DHCP DNS from AP, upstream forwarding disabled.");
                 }
             }
-
-            if (!naptEnabled) {
-                if (WiFi.AP.enableNAPT(true)) {
-                    naptEnabled = true;
-                    Serial.println("[NAPT] Enabled successfully.");
-                } else {
-                    Serial.println("[NAPT] Failed to enable.");
-                }
-            }
             break;
 
         case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
-            Serial.println("[STA] Disconnected.");
+            Serial.printf("[STA] Disconnected (reason: %d).\n", info.wifi_sta_disconnected.reason);
             naptEnabled = false;
             lastStaRetryMs = millis();
+            break;
+
+        case ARDUINO_EVENT_WIFI_AP_START:
+            apStarted = true;
+            Serial.println("[AP] Interface ready.");
+            break;
+
+        case ARDUINO_EVENT_WIFI_AP_STOP:
+            apStarted = false;
+            naptEnabled = false;
             break;
 
         case ARDUINO_EVENT_WIFI_AP_STACONNECTED:
@@ -628,7 +643,12 @@ void setup() {
     WiFi.persistent(false);
     WiFi.setAutoReconnect(false);
     WiFi.mode(WIFI_AP_STA);
+
+    // Configure PHY parameters before connecting STA to avoid triggering a disconnect later
     esp_wifi_set_ps(WIFI_PS_NONE);
+    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
+    esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
+    WiFi.setTxPower(WIFI_POWER_15dBm);
 
     // Connect STA first so SoftAP can start on the exact same Wi-Fi channel
     int apChannel = 6;
@@ -663,22 +683,8 @@ void setup() {
     ap_cfg.ap.pmf_cfg.required = false;
     esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
 
-    // Lower TX power, force 20MHz bandwidth, and disable power save
-    WiFi.setTxPower(WIFI_POWER_15dBm);
-    esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
-    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
-    esp_wifi_set_ps(WIFI_PS_NONE);
-
     Serial.printf("[AP] Started: %s (%s, Ch %d, 15dBm, WPA2-PSK, PMF=off)\n",
                   apSsid.c_str(), apIP.toString().c_str(), apChannel);
-
-    // Enable NAPT if STA connected before SoftAP started
-    if (WiFi.status() == WL_CONNECTED && !naptEnabled) {
-        if (WiFi.AP.enableNAPT(true)) {
-            naptEnabled = true;
-            Serial.println("[NAPT] Enabled successfully.");
-        }
-    }
 
     // Start DNS filter and upstream forwarder
     dnsServer.begin(53);
@@ -697,8 +703,21 @@ void loop() {
     webServer.handleClient();
     handleDnsFilter();
 
-    // Periodically retry STA only when no SoftAP clients are connected
-    if (staSsid.length() > 0 && WiFi.status() != WL_CONNECTED && WiFi.softAPgetStationNum() == 0) {
+    // Enable NAPT from main loop once both AP and STA are ready
+    if (apStarted && WiFi.status() == WL_CONNECTED && !naptEnabled) {
+        if (millis() - lastNaptRetryMs >= NAPT_RETRY_INTERVAL_MS) {
+            lastNaptRetryMs = millis();
+            if (WiFi.AP.enableNAPT(true)) {
+                naptEnabled = true;
+                Serial.println("[NAPT] Enabled successfully.");
+            } else {
+                Serial.println("[NAPT] Failed to enable, retrying...");
+            }
+        }
+    }
+
+    // Periodically retry STA if disconnected
+    if (staSsid.length() > 0 && WiFi.status() != WL_CONNECTED) {
         if (millis() - lastStaRetryMs >= STA_RETRY_INTERVAL_MS) {
             lastStaRetryMs = millis();
             Serial.printf("[STA] Retrying connection to %s...\n", staSsid.c_str());

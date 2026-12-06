@@ -26,6 +26,14 @@ Usage:
 11. Default block all internet domain name, add to Allow Domains if needed
 <BR><BR>
 
+Allow Domains:
+# KaiTube
+www.youtube.com
+i.ytimg.com
+googlevideo.com
+oauth2.googleapis.com
+<BR><BR>
+
 Warning:
 01. You try this at your own risk.
 02. DO NOT ADD "nintendo" into Allow Domains.
