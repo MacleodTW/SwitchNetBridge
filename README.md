@@ -26,12 +26,12 @@ Usage:
 11. Default block all internet domain name, add to Allow Domains if needed
 <BR><BR>
 
-Allow Domains:
-# KaiTube
-www.youtube.com
-i.ytimg.com
-googlevideo.com
-oauth2.googleapis.com
+Allow Domains:<BR>
+\# KaiTube<BR>
+www&#8203;.youtube&#8203;.com<BR>
+i.ytimg.com<BR>
+googlevideo.com<BR>
+oauth2.googleapis.com<BR>
 <BR><BR>
 
 Warning:
