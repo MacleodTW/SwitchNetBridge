@@ -29,9 +29,9 @@ Usage:
 Allow Domains:<BR>
 \# KaiTube<BR>
 www&#8203;.youtube&#8203;.com<BR>
-i.ytimg.com<BR>
+ytimg.com<BR>
 googlevideo.com<BR>
-oauth2.googleapis.com<BR>
+googleapis.com<BR>
 <BR><BR>
 
 Warning:
