@@ -5,6 +5,9 @@
 #include <Preferences.h>
 #include <esp_wifi.h>
 #include <lwip/ip6_addr.h>
+#include <EspUsbDevice.h>
+#include <esp_netif.h>
+#include <lwip/dns.h>
 
 // Network and service objects
 Preferences prefs;
@@ -58,6 +61,16 @@ String allowlistRaw = DEFAULT_ALLOWLIST;
 bool showAllowDns = false;
 bool showBlockDns = false;
 
+// TX power options for the radio, selectable from the web UI. Index maps to
+// the wifi_power_t enum below (default = 18.5dBm, a good balance of range
+// and heat on the small S3-Zero dongle).
+static const wifi_power_t TX_POWER_LEVELS[] = {
+    WIFI_POWER_15dBm, WIFI_POWER_18_5dBm, WIFI_POWER_19_5dBm
+};
+static const char* TX_POWER_LABELS[] = { "15", "18.5", "19.5" };
+#define TX_POWER_DEFAULT_INDEX 1
+int txPowerIndex = TX_POWER_DEFAULT_INDEX;
+
 IPAddress apIP(192, 168, 4, 1);
 IPAddress apGateway(192, 168, 4, 1);
 IPAddress apSubnet(255, 255, 255, 0);
@@ -75,6 +88,37 @@ const unsigned long STA_RETRY_INTERVAL_MS = 30000;
 unsigned long lastNaptRetryMs = 0;
 const unsigned long NAPT_RETRY_INTERVAL_MS = 1000;
 
+// Upstream (internet source) selection
+enum UpstreamMode : uint8_t {
+    UPSTREAM_STA = 0,      // Wireless station (connect to a Wi-Fi AP)
+    UPSTREAM_USB_NCM = 1   // USB CDC-NCM device (Windows/Android USB tethering)
+};
+int upstreamMode = UPSTREAM_STA;
+
+// USB device: a CDC ACM console (always present) plus an optional CDC-NCM
+// network function used when the upstream is USB NCM.
+EspUsbDevice usbDevice;
+EspUsbDeviceCdcSerial usbConsole(usbDevice, "Console");
+EspUsbDeviceNet* usbNet = nullptr;
+bool usbNcmStarted = false;
+bool usbNcmLinkUp = false;
+
+// With ARDUINO_USB_CDC_ON_BOOT=0 (required by EspUsbDevice) the core maps
+// "Serial" to UART0. Redirect it to the EspUsbDevice CDC console so the debug
+// logs go over USB instead.
+#ifdef Serial
+#undef Serial
+#endif
+#define Serial usbConsole
+
+// Forward declarations for helpers defined later in this file
+bool upstreamIsUp();
+void updateUpstreamDnsNcm();
+void initUsbDevice();
+void startNcmNetwork();
+void loopSta();
+void loopUsbNcm();
+
 // Load settings from NVS
 void loadConfig() {
     if (prefs.begin("relay_cfg", true)) {
@@ -88,6 +132,14 @@ void loadConfig() {
         allowlistRaw = prefs.getString("allowlist", DEFAULT_ALLOWLIST);
         showAllowDns = prefs.getBool("show_allow_dns", false);
         showBlockDns = prefs.getBool("show_block_dns", false);
+        upstreamMode = prefs.getInt("upstream", UPSTREAM_STA);
+        if (upstreamMode != UPSTREAM_STA && upstreamMode != UPSTREAM_USB_NCM) {
+            upstreamMode = UPSTREAM_STA;
+        }
+        txPowerIndex = prefs.getInt("tx_power", TX_POWER_DEFAULT_INDEX);
+        if (txPowerIndex < 0 || txPowerIndex > 2) {
+            txPowerIndex = TX_POWER_DEFAULT_INDEX;
+        }
         prefs.end();
     } else {
         Serial.println("[CFG] No saved config found, using defaults.");
@@ -112,6 +164,8 @@ void saveConfig() {
     prefs.putString("allowlist", allowlistRaw);
     prefs.putBool("show_allow_dns", showAllowDns);
     prefs.putBool("show_block_dns", showBlockDns);
+    prefs.putInt("upstream", upstreamMode);
+    prefs.putInt("tx_power", txPowerIndex);
     prefs.end();
 }
 
@@ -405,8 +459,8 @@ void handleDnsFilter() {
         return;
     }
 
-    // 3. Forward allowed query to upstream DNS if STA is connected and upstream DNS is valid
-    if (WiFi.status() == WL_CONNECTED && upstreamDnsIP != IPAddress(0, 0, 0, 0)) {
+    // 3. Forward allowed query to upstream DNS if the selected upstream is up and DNS is valid
+    if (upstreamIsUp() && upstreamDnsIP != IPAddress(0, 0, 0, 0)) {
         // Drain any stale upstream responses before sending a new query
         while (dnsUpstream.parsePacket() > 0) {
             dnsUpstream.read(upstreamRespBuf, sizeof(upstreamRespBuf));
@@ -449,9 +503,10 @@ void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
             Serial.printf("[STA] Connected! IP: %s (Ch %d)\n",
                           WiFi.localIP().toString().c_str(), WiFi.channel());
 
-            // Ensure modem sleep remains disabled and TX power stays capped after STA connects
+            // Ensure modem sleep stays disabled and TX power stays at the
+            // configured level after STA connects
             esp_wifi_set_ps(WIFI_PS_NONE);
-            WiFi.setTxPower(WIFI_POWER_15dBm);
+            WiFi.setTxPower(TX_POWER_LEVELS[txPowerIndex]);
 
             // Auto-obtain upstream DNS from AP DHCP if not manually overridden
             if (upstreamDnsStr.length() == 0) {
@@ -539,47 +594,124 @@ void handleHttpNotFound() {
 
 // Web UI: Settings page at /dns
 void handleDnsPage() {
-    String staStatus = (WiFi.status() == WL_CONNECTED)
-        ? ("Connected (" + WiFi.localIP().toString() + ", Ch " + String(WiFi.channel()) + ")")
-        : "Disconnected";
+    String upStatus;
+    if (upstreamMode == UPSTREAM_USB_NCM) {
+        upStatus = (usbNet && usbNet->networkUp() && usbNet->linkUp())
+            ? ("Connected (" + usbNet->localIP().toString() + ")")
+            : "Disconnected";
+    } else {
+        upStatus = (WiFi.status() == WL_CONNECTED)
+            ? ("Connected (" + WiFi.localIP().toString() + ", Ch " + String(WiFi.channel()) + ")")
+            : "Disconnected";
+    }
 
-    String html = "<!DOCTYPE html><html><head><meta charset='utf-8'>";
+    String html = "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>";
     html += "<meta name='viewport' content='width=device-width,initial-scale=1'>";
     html += "<title>ESP32-S3 SwitchBridge</title>";
-    html += "<style>body{font-family:sans-serif;max-width:560px;margin:20px auto;padding:0 15px;}";
-    html += "input,textarea{width:100%;box-sizing:border-box;margin:6px 0 14px;padding:8px;font-family:monospace;}";
-    html += "input[type='checkbox']{width:auto;margin:0 8px 0 0;vertical-align:middle;}";
-    html += "button{padding:10px 16px;background:#0066cc;color:#fff;border:none;cursor:pointer;margin-right:8px;}";
-    html += "button:disabled{background:#999;cursor:not-allowed;}";
-    html += "button.sec{background:#666;}";
-    html += "#saveMsg{display:none;padding:10px 12px;margin:12px 0;background:#e6f4ea;color:#137333;border:1px solid #ceead6;border-radius:4px;font-weight:bold;}</style></head><body>";
-    html += "<h2>ESP32-S3 SwitchBridge</h2>";
+    html += "<style>";
+    html += "*{box-sizing:border-box}";
+    html += "body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#0d1117;color:#e6edf3;margin:0;padding:20px 14px 40px;}";
+    html += ".wrap{max-width:620px;margin:0 auto;}";
+    html += "header{text-align:center;margin-bottom:18px;}";
+    html += "header h2{margin:0;font-size:22px;color:#58a6ff;}";
+    html += "header p{margin:4px 0 0;font-size:13px;color:#8b949e;}";
+    html += ".card{background:#161b22;border:1px solid #30363d;border-radius:14px;padding:16px 18px;margin-bottom:14px;}";
+    html += ".card h3{margin:0 0 12px;font-size:15px;color:#58a6ff;border-bottom:1px solid #30363d;padding-bottom:8px;}";
+    html += ".status-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px 16px;}";
+    html += ".status-item{display:flex;flex-direction:column;gap:3px;min-width:0;}";
+    html += ".status-item.full{grid-column:1/-1;}";
+    html += ".status-item .k{font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:#8b949e;font-weight:600;}";
+    html += ".status-item .v{font-size:14px;font-weight:600;word-break:break-word;}";
+    html += ".badge{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:600;}";
+    html += ".badge.on{background:#12261e;color:#3fb950;}";
+    html += ".badge.off{background:#2d1518;color:#f85149;}";
+    html += "label.f{display:block;margin-bottom:12px;font-size:13px;color:#c9d1d9;}";
+    html += "label.f span{display:block;font-weight:600;margin-bottom:5px;}";
+    html += "input,textarea{width:100%;padding:9px 11px;border:1px solid #30363d;border-radius:8px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;background:#0d1117;color:#e6edf3;}";
+    html += "input:focus,textarea:focus{outline:none;border-color:#58a6ff;box-shadow:0 0 0 3px rgba(88,166,255,.15);background:#0d1117;}";
+    html += "textarea{resize:vertical;}";
+    html += "input[type='radio'],input[type='checkbox']{width:auto;margin:0 6px 0 0;vertical-align:middle;accent-color:#58a6ff;}";
+    html += ".radio-row{display:flex;gap:18px;flex-wrap:wrap;margin-bottom:4px;}";
+    html += ".radio-row label{display:flex;align-items:center;font-size:14px;font-weight:500;cursor:pointer;}";
+    html += ".actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:16px;}";
+    html += "button{padding:11px 20px;border:none;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer;background:#1f6feb;color:#fff;}";
+    html += "button:hover{background:#388bfd;}";
+    html += "button:disabled{background:#30363d;color:#8b949e;cursor:not-allowed;}";
+    html += "button.sec{background:#21262d;color:#c9d1d9;}";
+    html += "button.sec:hover{background:#30363d;}";
+    html += "#saveMsg{display:none;padding:12px 14px;margin:14px 0;border-radius:8px;font-weight:600;background:#12261e;color:#3fb950;border:1px solid #1f6f3a;}";
+    html += "code{background:#21262d;padding:1px 5px;border-radius:4px;font-size:12px;color:#e6edf3;}";
+    html += ".hint{font-size:12px;color:#8b949e;margin:-6px 0 12px;}";
+    html += ".sep{border:none;border-top:1px solid #30363d;margin:18px 0 16px;}";
+    html += "</style></head><body><div class='wrap'>";
+    html += "<header><h2>ESP32-S3 SwitchBridge</h2><p>Network relay &amp; DNS configuration</p></header>";
     html += "<div id='saveMsg'></div>";
-    html += "<p><b>STA Status:</b> " + staStatus + "<br>";
-    html += "<b>AP Clients:</b> " + String(WiFi.softAPgetStationNum()) + "<br>";
-    html += "<b>NAPT:</b> " + String(naptEnabled ? "Active" : "Inactive") + "<br>";
-    html += "<b>Active Upstream DNS:</b> " + upstreamDnsIP.toString() +
-            (upstreamDnsStr.length() == 0 ? " (Auto from AP)" : " (Manual)") + "</p>";
+    html += "<div class='card'>";
+    html += "<h3>System Status</h3>";
+    html += "<div class='status-grid'>";
+    html += "<div class='status-item'><span class='k'>Upstream</span><span class='v'>" + String(upstreamMode == UPSTREAM_USB_NCM ? "USB NCM" : "WiFi STA") + "</span></div>";
+    html += "<div class='status-item'><span class='k'>NAPT</span><span class='v'>" + String(naptEnabled ? "<span class='badge on'>Active</span>" : "<span class='badge off'>Inactive</span>") + "</span></div>";
+    html += "<div class='status-item'><span class='k'>AP Clients</span><span class='v'>" + String(WiFi.softAPgetStationNum()) + "</span></div>";
+    html += "<div class='status-item'><span class='k'>Active Upstream DNS</span><span class='v'>" + upstreamDnsIP.toString() + (upstreamDnsStr.length() == 0 ? " (Auto)" : " (Manual)") + "</span></div>";
+    html += "<div class='status-item full'><span class='k'>Upstream Status</span><span class='v'>" + upStatus + "</span></div>";
+    html += "</div></div>";
     html += "<form id='cfgForm' method='POST' action='/dns/save'>";
+    html += "<div class='card'>";
+    html += "<h3>Upstream (Internet Source)</h3>";
+    html += "<div class='radio-row'>";
+    html += "<label><input type='radio' name='upstream' value='sta'" + String(upstreamMode == UPSTREAM_STA ? " checked" : "") + ">WiFi</label>";
+    html += "<label><input type='radio' name='upstream' value='usb'" + String(upstreamMode == UPSTREAM_USB_NCM ? " checked" : "") + ">USB</label>";
+    html += "</div></div>";
+    html += "<div class='card'>";
     html += "<h3>Upstream Wi-Fi (Station)</h3>";
-    html += "SSID:<input name='sta_ssid' value='" + staSsid + "'>";
-    html += "Password:<input name='sta_pass' type='password' value='" + staPass + "'>";
+    html += "<label class='f'><span>SSID</span><input name='sta_ssid' value='" + staSsid + "'></label>";
+    html += "<label class='f'><span>Password</span><input name='sta_pass' type='password' value='" + staPass + "'></label>";
+    html += "</div>";
+    html += "<div class='card'>";
     html += "<h3>Relay AP</h3>";
-    html += "AP SSID:<input name='ap_ssid' value='" + apSsid + "'>";
-    html += "AP Password (min 8 chars):<input name='ap_pass' type='password' value='" + apPass + "'>";
-    html += "<h3>DNS Settings (IPv4 & IPv6)</h3>";
-    html += "<label style='display:block;margin:6px 0 8px;cursor:pointer;'>";
-    html += "<input type='checkbox' name='show_allow_dns' value='1'" + String(showAllowDns ? " checked" : "") + ">show allow dns</label>";
-    html += "<label style='display:block;margin:6px 0 14px;cursor:pointer;'>";
-    html += "<input type='checkbox' name='show_block_dns' value='1'" + String(showBlockDns ? " checked" : "") + ">show block dns</label>";
-    html += "Upstream DNS (leave blank for Auto from AP):<input name='up_dns' placeholder='Auto (from upstream AP)' value='" + upstreamDnsStr + "'>";
-    html += "Custom DNS IP List (<code>domain</code>, <code>domain ipv4</code>, or <code>domain ipv6</code>):<textarea name='custom_dns' rows='10'>" + customDnsRaw + "</textarea>";
-    html += "Allowed Domains (whitelist, blocks all others, # for comments):<textarea name='allowlist' rows='10'>" + allowlistRaw + "</textarea>";
-    html += "<button id='saveBtn' type='submit'>Save & Reboot</button>";
-    html += "</form><br>";
+    html += "<label class='f'><span>AP SSID</span><input name='ap_ssid' value='" + apSsid + "'></label>";
+    html += "<label class='f'><span>AP Password (min 8 chars)</span><input name='ap_pass' type='password' value='" + apPass + "'></label>";
+    html += "</div>";
+    html += "<div class='card'>";
+    html += "<h3>Radio TX Power</h3>";
+    html += "<div class='radio-row'>";
+    for (size_t i = 0; i < sizeof(TX_POWER_LEVELS) / sizeof(TX_POWER_LEVELS[0]); i++) {
+        html += "<label><input type='radio' name='tx_power' value='" + String((int)i) + "'";
+        html += String(txPowerIndex == (int)i ? " checked" : "") + ">" + TX_POWER_LABELS[i] + " dBm</label>";
+    }
+    html += "</div>";
+    html += "<p class='hint'>Higher = better range &amp; speed, but more heat and closer to the legal limit.</p>";
+    html += "</div>";
+    html += "<div class='card'>";
+    html += "<h3>DNS Settings (IPv4 &amp; IPv6)</h3>";
+    html += "<div class='radio-row'>";
+    html += "<label><input type='checkbox' name='show_allow_dns' value='1'" + String(showAllowDns ? " checked" : "") + ">show allow dns</label>";
+    html += "<label><input type='checkbox' name='show_block_dns' value='1'" + String(showBlockDns ? " checked" : "") + ">show block dns</label>";
+    html += "</div>";
+    html += "<hr class='sep'>";
+    html += "<label class='f'><span>Upstream DNS</span><input name='up_dns' placeholder='Auto (from upstream AP)' value='" + upstreamDnsStr + "'></label>";
+    html += "<p class='hint'>Leave blank for Auto from AP</p>";
+    html += "<hr class='sep'>";
+    html += "<label class='f'><span>Custom DNS IP List</span><textarea name='custom_dns' rows='10'>" + customDnsRaw + "</textarea></label>";
+    html += "<p class='hint'>Format: <code>domain</code>, <code>domain ipv4</code>, or <code>domain ipv6</code></p>";
+    html += "<hr class='sep'>";
+    html += "<label class='f'><span>Allowed Domains (whitelist)</span><textarea name='allowlist' rows='10'>" + allowlistRaw + "</textarea></label>";
+    html += "<p class='hint'>Whitelist blocks all others; use <code>#</code> for comments</p>";
+    html += "</div></form>";
+    html += "<div class='card'>";
+    html += "<div class='actions' style='margin-top:0;gap:40px;justify-content:center'>";
+    html += "<button id='saveBtn' type='submit' form='cfgForm'>Save &amp; Reboot</button>";
     html += "<form method='POST' action='/dns/reset' onsubmit=\"return confirm('Reset Custom DNS & Allowlist to default?');\">";
-    html += "<button type='submit' class='sec'>Reset DNS Lists to Default</button></form>";
+    html += "<button type='submit' class='sec'>Reset DNS List to Default</button></form>";
+    html += "</div>";
+    html += "</div>";
     html += "<script>";
+    html += "function updateUpstreamUi(){";
+    html += "  var usb=document.querySelector('input[name=upstream][value=usb]').checked;";
+    html += "  ['sta_ssid','sta_pass'].forEach(function(n){var el=document.querySelector('[name='+n+']');if(el)el.disabled=usb;});";
+    html += "}";
+    html += "document.querySelectorAll('input[name=upstream]').forEach(function(r){r.addEventListener('change',updateUpstreamUi);});";
+    html += "updateUpstreamUi();";
     html += "document.getElementById('cfgForm').addEventListener('submit', function(e) {";
     html += "  e.preventDefault();";
     html += "  var btn = document.getElementById('saveBtn');";
@@ -594,13 +726,16 @@ void handleDnsPage() {
     html += "    .catch(function() { msg.textContent = 'Saved! Rebooting ESP32-S3...'; });";
     html += "});";
     html += "</script>";
-    html += "</body></html>";
+    html += "</div></body></html>";
 
     webServer.send(200, "text/html", html);
 }
 
 // Web UI: Save configuration at /dns/save (called via background fetch)
 void handleSave() {
+    if (webServer.hasArg("upstream")) {
+        upstreamMode = (webServer.arg("upstream") == "usb") ? UPSTREAM_USB_NCM : UPSTREAM_STA;
+    }
     if (webServer.hasArg("sta_ssid")) staSsid = webServer.arg("sta_ssid");
     if (webServer.hasArg("sta_pass")) staPass = webServer.arg("sta_pass");
     if (webServer.hasArg("ap_ssid") && webServer.arg("ap_ssid").length() > 0) apSsid = webServer.arg("ap_ssid");
@@ -613,6 +748,10 @@ void handleSave() {
     if (webServer.hasArg("allowlist")) allowlistRaw = webServer.arg("allowlist");
     showAllowDns = webServer.hasArg("show_allow_dns");
     showBlockDns = webServer.hasArg("show_block_dns");
+    if (webServer.hasArg("tx_power")) {
+        int idx = webServer.arg("tx_power").toInt();
+        if (idx >= 0 && idx <= 2) txPowerIndex = idx;
+    }
 
     saveConfig();
     webServer.send(200, "text/plain", "Saved! Rebooting ESP32-S3...");
@@ -633,26 +772,173 @@ void handleResetDns() {
     webServer.send(303);
 }
 
-void setup() {
-    Serial.begin(115200);
-    delay(500);
+// True when the currently selected upstream (internet source) is usable
+bool upstreamIsUp() {
+    if (upstreamMode == UPSTREAM_USB_NCM) {
+        return usbNcmStarted && usbNet && usbNet->networkUp() && usbNet->linkUp();
+    }
+    return WiFi.status() == WL_CONNECTED;
+}
 
+// In USB NCM mode, read the DNS server learned from the host's DHCP server
+void updateUpstreamDnsNcm() {
+    if (upstreamDnsStr.length() > 0) return; // manual override wins
+
+    const ip_addr_t* dns = dns_getserver(0);
+    if (dns != nullptr && IP_IS_V4(dns) && !ip_addr_isany(dns)) {
+        IPAddress d(ip4_addr_get_u32(ip_2_ip4(dns)));
+        if (d != IPAddress(0, 0, 0, 0) && d != upstreamDnsIP) {
+            upstreamDnsIP = d;
+            Serial.printf("[DNS] Upstream DNS from USB NCM DHCP: %s\n", d.toString().c_str());
+        }
+    }
+}
+
+// Start the USB composite device. It always carries a CDC ACM console; when
+// the upstream is USB NCM it also carries the CDC-NCM network function.
+void initUsbDevice() {
+    EspUsbBulkStreamConfig cdcCfg;   // defaults: 512-byte RX/TX rings
+    cdcCfg.txCapacity = 2048;        // more log buffering before dropping
+    if (usbConsole.configure(cdcCfg) != ESP_OK) {
+        Serial.println("[USB] CDC console configure() failed.");
+        return;
+    }
+    // Never block the main/DNS loop when the host isn't reading the console
+    // (e.g. the ESP32 is plugged into a phone that only uses the NCM link).
+    usbConsole.setTxTimeoutMs(0);
+
+    EspUsbDeviceConfig identity;
+    identity.vid = 0x303a;          // Espressif
+    identity.manufacturer = "Espressif System";
+    identity.serialNumber = "swnb-1";
+
+    if (upstreamMode == UPSTREAM_USB_NCM) {
+        usbNet = new EspUsbDeviceNet(usbDevice);
+        EspUsbNetConfig cfg;
+        cfg.name = "SwitchNetBridge NCM";
+        if (usbNet->configure(cfg) != ESP_OK) {
+            Serial.println("[NCM] configure() failed.");
+            delete usbNet;
+            usbNet = nullptr;
+            return;
+        }
+        // Upstream: obtain an address from the host via DHCP and make this
+        // interface the default route (the WAN side of NAPT).
+        usbNet->dhcpClient(true);
+        usbNet->defaultRoute(true);
+        identity.pid = 0x4032;
+        identity.product = "SwitchNetBridge NCM";
+    } else {
+        identity.pid = 0x4031;
+        identity.product = "SwitchNetBridge Console";
+    }
+
+    if (!usbDevice.begin(identity)) {
+        Serial.printf("[USB] device.begin() failed: %s\n", usbDevice.lastErrorName());
+        return;
+    }
+    Serial.printf("[USB] Composite device started: %s\n",
+                  upstreamMode == UPSTREAM_USB_NCM ? "CDC NCM + CDC console" : "CDC console");
+}
+
+// Start the NCM IP layer (esp_netif + DHCP client) as the upstream WAN.
+void startNcmNetwork() {
+    if (!usbNet) return;
+    if (!usbNet->beginNetwork()) {
+        Serial.println("[NCM] beginNetwork() failed.");
+        return;
+    }
+    usbNcmStarted = true;
+    Serial.println("[NCM] USB CDC-NCM upstream ready (DHCP client, default route).");
+}
+
+// Wireless STA upstream: enable NAPT between SoftAP and STA, and reconnect if needed
+void loopSta() {
+    if (apStarted && WiFi.status() == WL_CONNECTED && !naptEnabled) {
+        if (millis() - lastNaptRetryMs >= NAPT_RETRY_INTERVAL_MS) {
+            lastNaptRetryMs = millis();
+            if (WiFi.AP.enableNAPT(true)) {
+                naptEnabled = true;
+                Serial.println("[NAPT] Enabled successfully.");
+            } else {
+                Serial.println("[NAPT] Failed to enable, retrying...");
+            }
+        }
+    }
+
+    if (staSsid.length() > 0 && WiFi.status() != WL_CONNECTED) {
+        if (millis() - lastStaRetryMs >= STA_RETRY_INTERVAL_MS) {
+            lastStaRetryMs = millis();
+            Serial.printf("[STA] Retrying connection to %s...\n", staSsid.c_str());
+            WiFi.begin(staSsid.c_str(), staPass.c_str());
+        }
+    }
+}
+
+// USB NCM upstream: enable NAPT between SoftAP and the USB NCM link
+void loopUsbNcm() {
+    if (!usbNcmStarted || !usbNet) return;
+
+    bool up = usbNet->networkUp() && usbNet->linkUp();
+    if (up != usbNcmLinkUp) {
+        usbNcmLinkUp = up;
+        if (up) {
+            Serial.printf("[NCM] Link UP, IP: %s\n", usbNet->localIP().toString().c_str());
+        } else {
+            Serial.println("[NCM] Link DOWN.");
+            naptEnabled = false;
+        }
+    }
+
+    updateUpstreamDnsNcm();
+
+    if (apStarted && up && !naptEnabled) {
+        if (millis() - lastNaptRetryMs >= NAPT_RETRY_INTERVAL_MS) {
+            lastNaptRetryMs = millis();
+            if (WiFi.AP.enableNAPT(true)) {
+                naptEnabled = true;
+                Serial.println("[NAPT] Enabled successfully (AP <-> USB NCM).");
+            } else {
+                Serial.println("[NAPT] Failed to enable, retrying...");
+            }
+        }
+    }
+}
+
+void setup() {
     loadConfig();
+
+    // Max CPU clock gives the software NAPT/IP-forwarding path (the main
+    // throughput bottleneck on ESP32) the most headroom.
+    setCpuFrequencyMhz(240);
+
+    // Start the USB composite device early so the CDC console is live for the
+    // logs that follow (the host enumerates it within a few hundred ms).
+    initUsbDevice();
+    delay(300);
 
     WiFi.onEvent(onWiFiEvent);
     WiFi.persistent(false);
     WiFi.setAutoReconnect(false);
-    WiFi.mode(WIFI_AP_STA);
+    if (upstreamMode == UPSTREAM_USB_NCM) {
+        WiFi.mode(WIFI_AP);   // SoftAP only; the USB NCM link is the upstream
+    } else {
+        WiFi.mode(WIFI_AP_STA);
+    }
 
     // Configure PHY parameters before connecting STA to avoid triggering a disconnect later
+    // 40MHz bandwidth roughly doubles the PHY rate ceiling vs 20MHz. If the link
+    // becomes unstable on a congested 2.4GHz band, revert HT40 back to HT20.
     esp_wifi_set_ps(WIFI_PS_NONE);
-    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
-    esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
-    WiFi.setTxPower(WIFI_POWER_15dBm);
+    if (upstreamMode == UPSTREAM_STA) {
+        esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
+    }
+    esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT40);
+    WiFi.setTxPower(TX_POWER_LEVELS[txPowerIndex]);
 
     // Connect STA first so SoftAP can start on the exact same Wi-Fi channel
     int apChannel = 6;
-    if (staSsid.length() > 0) {
+    if (upstreamMode == UPSTREAM_STA && staSsid.length() > 0) {
         Serial.printf("[STA] Connecting to %s...\n", staSsid.c_str());
         WiFi.begin(staSsid.c_str(), staPass.c_str());
 
@@ -671,6 +957,19 @@ void setup() {
         }
     }
 
+    // Start DNS filter and upstream forwarder BEFORE the SoftAP, so clients
+    // cannot associate and start querying before the filter is listening.
+    dnsServer.begin(53);
+    dnsUpstream.begin(5353);
+
+    // Start Web Server (Settings mounted at /dns, Nintendo connectivity check onNotFound)
+    webServer.on("/dns", HTTP_GET, handleDnsPage);
+    webServer.on("/dns/save", HTTP_POST, handleSave);
+    webServer.on("/dns/reset", HTTP_POST, handleResetDns);
+    webServer.onNotFound(handleHttpNotFound);
+    webServer.begin();
+    Serial.println("[WEB] Settings page started on http://192.168.4.1/dns");
+
     // Configure SoftAP with itself (192.168.4.1) as Gateway and DNS Server
     WiFi.softAPConfig(apIP, apGateway, apSubnet, apDhcpStart, apIP);
     WiFi.softAP(apSsid.c_str(), apPass.c_str(), apChannel, 0, 4);
@@ -683,45 +982,23 @@ void setup() {
     ap_cfg.ap.pmf_cfg.required = false;
     esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
 
-    Serial.printf("[AP] Started: %s (%s, Ch %d, 15dBm, WPA2-PSK, PMF=off)\n",
-                  apSsid.c_str(), apIP.toString().c_str(), apChannel);
+    Serial.printf("[AP] Started: %s (%s, Ch %d, %sdBm, HT40, WPA2-PSK, PMF=off)\n",
+                  apSsid.c_str(), apIP.toString().c_str(), apChannel,
+                  TX_POWER_LABELS[txPowerIndex]);
 
-    // Start DNS filter and upstream forwarder
-    dnsServer.begin(53);
-    dnsUpstream.begin(5353);
-
-    // Start Web Server (Settings mounted at /dns, Nintendo connectivity check onNotFound)
-    webServer.on("/dns", HTTP_GET, handleDnsPage);
-    webServer.on("/dns/save", HTTP_POST, handleSave);
-    webServer.on("/dns/reset", HTTP_POST, handleResetDns);
-    webServer.onNotFound(handleHttpNotFound);
-    webServer.begin();
-    Serial.println("[WEB] Settings page started on http://192.168.4.1/dns");
+    // Start the NCM IP layer if the USB NCM upstream is selected
+    if (upstreamMode == UPSTREAM_USB_NCM) {
+        startNcmNetwork();
+    }
 }
 
 void loop() {
     webServer.handleClient();
     handleDnsFilter();
 
-    // Enable NAPT from main loop once both AP and STA are ready
-    if (apStarted && WiFi.status() == WL_CONNECTED && !naptEnabled) {
-        if (millis() - lastNaptRetryMs >= NAPT_RETRY_INTERVAL_MS) {
-            lastNaptRetryMs = millis();
-            if (WiFi.AP.enableNAPT(true)) {
-                naptEnabled = true;
-                Serial.println("[NAPT] Enabled successfully.");
-            } else {
-                Serial.println("[NAPT] Failed to enable, retrying...");
-            }
-        }
-    }
-
-    // Periodically retry STA if disconnected
-    if (staSsid.length() > 0 && WiFi.status() != WL_CONNECTED) {
-        if (millis() - lastStaRetryMs >= STA_RETRY_INTERVAL_MS) {
-            lastStaRetryMs = millis();
-            Serial.printf("[STA] Retrying connection to %s...\n", staSsid.c_str());
-            WiFi.begin(staSsid.c_str(), staPass.c_str());
-        }
+    if (upstreamMode == UPSTREAM_USB_NCM) {
+        loopUsbNcm();
+    } else {
+        loopSta();
     }
 }
